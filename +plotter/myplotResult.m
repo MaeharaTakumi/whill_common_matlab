@@ -17,6 +17,7 @@ function  myplotResult(DATAdir,cfg,MAPfile)
     %   LiDAR_age：Plant.Stamp と使った点群の stamp の差（点群の古さ）．2026-11-26 から Plant.Stamp は最新の TF の stamp なので，
     %     今より 20〜40 ms 先の予測の分だけ大きく出る（2026-11-19〜11-26 の記録は今の ROS の時刻，それより前は受け取った直後の data.Now）
     %   新しい点群を受け取った周期は，点群の stamp が前の周期と違う周期
+    %   Pose_XY_Yaw：Plant の x・y（右の縦軸）と yaw（左の縦軸）．Velocity：車輪のオドメトリ（Plant.odom）の速度（右）と角速度（左）
     %   NDT のフィットネススコア（ndt_fitness_score）：NDT_info.score（NDT の解での値）．地図を渡さなくても描く
     % 線は後に描くほど細くし，点線・破線は使わない．枠は 4 辺とも黒．図の大きさ・文字は computation_Time と同じ（newFigure）
     %% Settings
@@ -142,14 +143,12 @@ function  myplotResult(DATAdir,cfg,MAPfile)
         legend('Fitness score', sprintf('Average %.3g', av), 'Location', 'best')
         saveFigure('fitness_score', Outputdir)
 
-        % ヒストグラム（相対度数，ビンの幅 0.002 m^2，縦の線は平均）
+        % ヒストグラム（相対度数，ビンの幅 0.002 m^2．平均は描かない）
         newFigure();
         histogram(fit(ok), 'BinWidth', 0.002, 'Normalization', 'probability', ...
             'FaceColor', C(1,:), 'FaceAlpha', 1, 'EdgeColor', 'k');
-        xline(av, '-', 'Color', C(2,:), 'LineWidth', 2.0, 'Alpha', 1);
         xlabel('Fitness score [m$^2$]')
         ylabel('Relative frequency')
-        legend('Fitness score', sprintf('Average %.3g', av), 'Location', 'best')
         saveFigure('fitness_score_hist', Outputdir)
 
         % 最大の組の点群地図と点群（myplotPointCloudVideo の 1 コマと同じ描き方）
@@ -162,6 +161,18 @@ function  myplotResult(DATAdir,cfg,MAPfile)
 
     plotAngle(Tp, state, plantName);
     saveFigure('Angle', Outputdir)
+
+    % 平面の姿勢：左の縦軸に yaw，右の縦軸に x・y（Position・Angle と同じ値．x・y は最初の値からの差）
+    plotPlanarPose(Tp, state, plantName);
+    saveFigure('Pose_XY_Yaw', Outputdir)
+
+    % 車輪のオドメトリ（Plant.odom の v・omega．実機は motor_speed，Gazebo は /wheelchair/odom）：左の縦軸に角速度，右の縦軸に速度．
+    % 横軸は Plant と同じ周期から
+    if ismember('odom', userLocal.Properties.VariableNames) && size(userLocal.odom, 2) >= 2
+        odom = userLocal.odom(first:end, 1:2);
+        plotOdometry(Tp, odom);
+        saveFigure('Velocity', Outputdir)
+    end
 
     if ~isempty(lp)
         plotPosition(Tl, lidar, 'LiDAR pose at the cloud stamp');
@@ -358,36 +369,84 @@ function plotPosition(T, s, name)
     C = palette();
     ax = newFigure();
     yyaxis left
-    plot(T, s(:,1), '-', 'Color', C(1,:), 'LineWidth', 2.4);
-    plot(T, s(:,2), '-', 'Color', C(2,:), 'LineWidth', 1.8);
+    h1 = plot(T, s(:,1), '-', 'Color', C(1,:), 'LineWidth', 2.4);
+    h2 = plot(T, s(:,2), '-', 'Color', C(2,:), 'LineWidth', 1.8);
     ylabel('Position (X, Y) [m]')
     yyaxis right
-    plot(T, s(:,3), '-', 'Color', C(3,:), 'LineWidth', 1.2);
+    h3 = plot(T, s(:,3), '-', 'Color', C(3,:), 'LineWidth', 1.2);
     ylabel('Position (Z) [m]')
     ax.YAxis(1).Color = 'k';
     ax.YAxis(2).Color = 'k';
     xlabel('Time [s]')
     timeLim(T)
     title(name)
-    legend('X','Y','Z')
+    legendAboveLines(ax, [h1, h2, h3], {'X', 'Y', 'Z'})
 end
 
 function plotAngle(T, s, name)
     C = palette();
     ax = newFigure();
     yyaxis left
-    plot(T, s(:,4), '-', 'Color', C(1,:), 'LineWidth', 2.4);
-    plot(T, s(:,5), '-', 'Color', C(2,:), 'LineWidth', 1.8);
+    h1 = plot(T, s(:,4), '-', 'Color', C(1,:), 'LineWidth', 2.4);
+    h2 = plot(T, s(:,5), '-', 'Color', C(2,:), 'LineWidth', 1.8);
     ylabel('Angle (Roll, Pitch) [rad]')
     yyaxis right
-    plot(T, s(:,6), '-', 'Color', C(3,:), 'LineWidth', 1.2);
+    h3 = plot(T, s(:,6), '-', 'Color', C(3,:), 'LineWidth', 1.2);
     ylabel('Angle (Yaw) [rad]')
     ax.YAxis(1).Color = 'k';
     ax.YAxis(2).Color = 'k';
     xlabel('Time [s]')
     timeLim(T)
     title(name)
-    legend('Roll','Pitch','Yaw')
+    legendAboveLines(ax, [h1, h2, h3], {'Roll', 'Pitch', 'Yaw'})
+end
+
+function plotPlanarPose(T, s, name)
+    % 左の縦軸に yaw [rad]，右の縦軸に x・y [m]
+    C = palette();
+    ax = newFigure();
+    yyaxis left
+    hYaw = plot(T, s(:,6), '-', 'Color', C(3,:), 'LineWidth', 2.4);
+    ylabel('Yaw [rad]')
+    yyaxis right
+    hX = plot(T, s(:,1), '-', 'Color', C(1,:), 'LineWidth', 1.8);
+    hY = plot(T, s(:,2), '-', 'Color', C(2,:), 'LineWidth', 1.2);
+    ylabel('Position (X, Y) [m]')
+    ax.YAxis(1).Color = 'k';
+    ax.YAxis(2).Color = 'k';
+    xlabel('Time [s]')
+    timeLim(T)
+    title(name)
+    legendAboveLines(ax, [hX, hY, hYaw], {'X', 'Y', 'Yaw'})
+end
+
+function plotOdometry(T, odom)
+    % 左の縦軸に角速度 omega [rad/s]，右の縦軸に速度 v [m/s]
+    C = palette();
+    ax = newFigure();
+    yyaxis left
+    hW = plot(T, odom(:,2), '-', 'Color', C(3,:), 'LineWidth', 2.4);
+    ylabel('Angular velocity [rad/s]')
+    yyaxis right
+    hV = plot(T, odom(:,1), '-', 'Color', C(1,:), 'LineWidth', 1.6);
+    ylabel('Velocity [m/s]')
+    ax.YAxis(1).Color = 'k';
+    ax.YAxis(2).Color = 'k';
+    xlabel('Time [s]')
+    timeLim(T)
+    title('Wheel odometry')
+    legendAboveLines(ax, [hV, hW], {'Velocity', 'Angular velocity'})
+end
+
+function legendAboveLines(ax, handles, names)
+    % 左右に縦軸がある図の凡例．凡例の 'best' は片側の線しか避けないので，左右の縦軸とも上に範囲の 40 % の余白を足し，
+    % 凡例を右上（線の無いところ）に置く
+    for side = ["left", "right"]
+        yyaxis(ax, side);
+        yl = ylim(ax);
+        ylim(ax, [yl(1), yl(2) + 0.4*diff(yl)]);
+    end
+    legend(ax, handles, names, 'Location', 'northeast');
 end
 
 function [p,average] = plot_average(T,data)
