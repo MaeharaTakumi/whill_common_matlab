@@ -1,9 +1,10 @@
 function S = myplotResult(DATAdir,cfg,MAPfile,opts)
     % 自己位置推定（CR_debug）の記録を描く
-    %   DATAdir：記録のフォルダ．2 つ以上（string 配列）渡すと，それぞれの図を軸の範囲をそろえて描く（compareRuns．EKF あり・なしの比較など）
+    %   DATAdir：記録のフォルダ．2 つ以上（string 配列）渡すと，それぞれの図を軸の範囲をそろえて各記録の result2 に描く
+    %     （compareRuns．EKF あり・なしの比較など）
     %   MAPfile：点群地図（.pcd）．渡したときだけフィットネススコアを描く（省く・空なら描かない．無いファイルなら警告して描かない）
     %   opts（省略可．struct）：
-    %     Outputdir：図の置き場所（既定 DATAdir/result．比較のときは既定 <最初の記録の親>/compare で，その下に記録のフォルダ名ごと）
+    %     Outputdir：図の置き場所（既定 DATAdir/result．比較のときは既定で各記録の result2，渡せばその下に記録のフォルダ名ごと）
     %     TimeLim：比較のときの時間軸 [s]（既定 [0, 最も短い記録の終わりを秒で切り捨て]）
     %     Figures・Limits・Fitness：compareRuns が使う（描く図の名前・軸の範囲・求めたフィットネススコア）
     %   S：図に使った値（compareRuns が範囲を決めるのに使う）
@@ -204,6 +205,9 @@ function S = plotRun(DATAdir, MAPfile, opts)
                 edges = L.FitnessHist(1) + (0:round(diff(L.FitnessHist)/w))*w;
                 histogram(fit(ok), 'BinEdges', edges, style{:});
                 xlim(ax, L.FitnessHist)
+                if isfield(L, 'FitnessHistY') && ~isempty(L.FitnessHistY)
+                    ylim(ax, L.FitnessHistY)
+                end
             else
                 histogram(fit(ok), 'BinWidth', w, style{:});
             end
@@ -307,7 +311,7 @@ end
 function S = compareRuns(DATAdirs, MAPfile, opts)
     % 複数の記録の図を，軸の範囲をそろえて描く（EKF あり・なしの比較など）．値（平均・ヒストグラム）は各記録の全体のままで，範囲だけそろえる．
     %   そろえるもの：時間軸（opts.TimeLim）と，fitness_score・ndt_matching_time・ndt_angle_diff の縦軸，Pose_XY_Yaw の左右の縦軸，
-    %   fitness_score_hist の横軸（ビンの境目も）．縦軸の範囲は，時間軸の中の値（と平均）をまとめて描いたときの MATLAB の自動の範囲．
+    %   fitness_score_hist の横軸（ビンの境目も）と縦軸．縦軸の範囲は，時間軸の中の値（と平均）をまとめて描いたときの MATLAB の自動の範囲．
     %   1 回目は値だけ求め（フィットネススコアも），範囲を決めてから 2 回目に描く（フィットネススコアは計算し直さない）
     figs = ["fitness_score", "fitness_score_hist", "Pose_XY_Yaw", "ndt_matching_time", "ndt_angle_diff"];
     DATAdirs = strip(DATAdirs, 'right', '/');
@@ -343,21 +347,39 @@ function S = compareRuns(DATAdirs, MAPfile, opts)
     L.AngleDiff = autoLim(vAngle);
     L.Yaw = autoLim(vYaw);
     L.XY = autoLim(vXY);
+    % ヒストグラム：横軸（ビンの境目）は全記録の最小〜最大を 0.002 m^2 の倍数に広げた範囲，縦軸（相対度数）はそのビンで数えた最大から
     w = 0.002;
     L.FitnessHist = [];
+    L.FitnessHistY = [];
     if ~isempty(allFit)
         L.FitnessHist = [floor(min(allFit)/w), ceil(max(allFit)/w)]*w;
+        edges = L.FitnessHist(1) + (0:round(diff(L.FitnessHist)/w))*w;
+        vHist = {0};
+        for i = 1:numel(S)
+            if ~isempty(S(i).fitness)
+                f = S(i).fitness(~isnan(S(i).fitness));
+                vHist{end+1} = histcounts(f, edges, 'Normalization', 'probability'); %#ok<AGROW>
+            end
+        end
+        L.FitnessHistY = autoLim(vHist);
     end
-    fprintf(['myplotResult (compare): time [%g %g] s, fitness %s m^2, hist %s m^2, matching time %s s, angle diff %s deg, ' ...
-        'yaw %s rad, x y %s m\n'], tl, mat2str(L.Fitness, 4), mat2str(L.FitnessHist, 4), mat2str(L.MatchingTime, 4), ...
-        mat2str(L.AngleDiff, 4), mat2str(L.Yaw, 4), mat2str(L.XY, 4));
+    fprintf(['myplotResult (compare): time [%g %g] s, fitness %s m^2, hist %s m^2 (relative frequency %s), ' ...
+        'matching time %s s, angle diff %s deg, yaw %s rad, x y %s m\n'], tl, mat2str(L.Fitness, 4), mat2str(L.FitnessHist, 4), ...
+        mat2str(L.FitnessHistY, 4), mat2str(L.MatchingTime, 4), mat2str(L.AngleDiff, 4), mat2str(L.Yaw, 4), mat2str(L.XY, 4));
 
-    outRoot = string(getOpt(opts, 'Outputdir', fullfile(fileparts(DATAdirs(1)), "compare")));
+    % 置き場所：既定は各記録の result2．opts.Outputdir があればその下に記録のフォルダ名ごと
+    outRoot = string(getOpt(opts, 'Outputdir', ""));
     for i = 1:numel(S)
-        [~, name] = fileparts(DATAdirs(i));
+        if strlength(outRoot) == 0
+            out = fullfile(DATAdirs(i), "result2");
+        else
+            [~, name] = fileparts(DATAdirs(i));
+            out = fullfile(outRoot, name);
+        end
         plotRun(DATAdirs(i), MAPfile, struct('Figures', figs, 'Limits', L, ...
-            'Outputdir', fullfile(outRoot, name), 'Fitness', S(i).fitness));
+            'Outputdir', out, 'Fitness', S(i).fitness));
         close all
+        fprintf('myplotResult (compare): %s\n', out);
     end
 end
 
