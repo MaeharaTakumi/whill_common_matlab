@@ -5,7 +5,8 @@ function  myplotResult(DATAdir,cfg,MAPfile)
     %     angle_diff（受け取った周期だけ）．angle_diff は初期値と NDT の解のそれぞれの回転の大きさ（軸角の角度）の差で，2 つの姿勢の間の
     %     角度ではない（yaw が 0・±π をまたぐと小さく出る）ので，図では Rotation magnitude difference と呼ぶ
     %   フィットネススコア（fitness score）：MATLAB が受け取った点群と LIDAR_pose の組（新しい点群を受け取った周期）で，点群を地図に重ね，
-    %     各点から地図の最近傍点までの距離の二乗の平均 [m^2]（PCL の getFitnessScore と同じ定義．点群の前処理も pcl_localization と同じ）
+    %     各点から地図の最近傍点までの距離の二乗の平均 [m^2]（PCL の getFitnessScore と同じ定義．点群の前処理も pcl_localization と同じ）．
+    %     推移（fitness_score），ヒストグラム（fitness_score_hist），最大の組の点群地図と点群（fitness_score_max_scan．動画の 1 コマと同じ描き方）
     %   Plant（Matching，sensor(5)）：後輪間中心の姿勢（周期ごと．最新の /tf map → base（ekf_localizer の一番新しい刻み．今より 20〜40 ms 先の予測）．
     %     2026-11-19〜11-26 の記録は今の ROS の時刻の TF（引けなければ最新），2026-11-13 までは最新の TF）．
     %     2026-10-26 の 62 より前の記録は /ekf_pose（LiDAR の姿勢），68 より前は /localization/base_pose
@@ -71,6 +72,7 @@ function  myplotResult(DATAdir,cfg,MAPfile)
     % Plant．受け取る前の周期は 0 なので除き，yaw は ±pi で折り返さないようにつなぐ．平面の位置は最初の値からの差にする
     state = [userLocal.X,userLocal.Y,userLocal.Z,...
             userLocal.Roll,userLocal.Pitch,userLocal.Yaw];
+    baseAll = state;   % 地図座標系のまま（全周期．フィットネススコアが最大の組の図に使う）
     first = find(any(state(:,1:3) ~= 0, 2), 1);
     if isempty(first), first = 1; end
     Tp = T(first:end);
@@ -122,29 +124,37 @@ function  myplotResult(DATAdir,cfg,MAPfile)
         fprintf('myplotResult: no pair of point cloud and LIDAR_pose, fitness score skipped\n');
     else
         fit = fitnessScore(raw(isNewPair), lp, MAPfile);
-        % 点群の stamp の TF が引けず最新の TF を使った組（LIDAR_pose.Stamp が点群の stamp と違う）
-        if isfield(lp, 'Stamp')
-            stale = abs([lp.Stamp]' - stampL) > 1e-6;
-        else
-            stale = false(size(fit));
-        end
         ok = ~isnan(fit);
         av = mean(fit(ok));
-        fprintf('myplotResult: fitness score mean %.4g m^2 (%d pairs, latest TF used in %d)\n', av, nnz(ok), nnz(stale & ok));
+        [fmax, k] = max(fit);
+        pairCycles = find(isNewPair);
+        fprintf('myplotResult: fitness score mean %.4g m^2, max %.4g m^2 at t = %.2f s (%d pairs)\n', ...
+            av, fmax, T(pairCycles(k)), nnz(ok));
         C = palette();
+
+        % 推移
         newFigure();
         plot(Tl(ok), fit(ok), '-', 'Color', C(1,:), 'LineWidth', 2.0);
         plot(Tl([1,end]), [av, av], '-', 'Color', C(2,:), 'LineWidth', 1.2);
-        names = {'Fitness score', sprintf('Average %.3g', av)};
-        if any(stale & ok)
-            plot(Tl(stale & ok), fit(stale & ok), 'o', 'Color', C(3,:), 'MarkerFaceColor', C(3,:), 'MarkerSize', 3);
-            names{end+1} = 'Latest TF used';   % 点群の stamp の TF が引けなかった組
-        end
         xlabel('Time [s]')
         ylabel('Fitness score [m$^2$]')
         timeLim(Tl)
-        legend(names, 'Location', 'best')
+        legend('Fitness score', sprintf('Average %.3g', av), 'Location', 'best')
         saveFigure('fitness_score', Outputdir)
+
+        % ヒストグラム（相対度数，ビンの幅 0.002 m^2，縦の線は平均）
+        newFigure();
+        histogram(fit(ok), 'BinWidth', 0.002, 'Normalization', 'probability', ...
+            'FaceColor', C(1,:), 'FaceAlpha', 1, 'EdgeColor', 'k');
+        xline(av, '-', 'Color', C(2,:), 'LineWidth', 2.0, 'Alpha', 1);
+        xlabel('Fitness score [m$^2$]')
+        ylabel('Relative frequency')
+        legend('Fitness score', sprintf('Average %.3g', av), 'Location', 'best')
+        saveFigure('fitness_score_hist', Outputdir)
+
+        % 最大の組の点群地図と点群（myplotPointCloudVideo の 1 コマと同じ描き方）
+        plotScanOnMap(MAPfile, raw{pairCycles(k)}.LIDAR, lp(k), baseAll, pairCycles(k), T, fmax);
+        saveFigure('fitness_score_max_scan', Outputdir, 14)
     end
 
     plotPosition(Tp, state, plantName);
@@ -208,6 +218,55 @@ function t = cloudStamp(r)
     if isfield(r,'LIDAR') && ~isempty(r.LIDAR)
         t = double(r.LIDAR.header.stamp.sec) + double(r.LIDAR.header.stamp.nanosec)*1e-9;
     end
+end
+
+function plotScanOnMap(MAPfile, cloud, L, base, cyc, T, fmax)
+    % フィットネススコアが最大の組の点群地図と点群．myplotPointCloudVideo の 1 コマと同じ描き方：図 1200 × 760 px 相当，
+    % 地図は 0.05 m で間引き，地図・点群とも LiDAR の高さから -1.0〜1.2 m，自己位置から X ±14・Y ±8 m．点群は LiDAR の姿勢 L で地図座標系に直す．
+    % 軌跡（その周期まで）・車両中心・向きは Plant（base），緑の点は LiDAR．時刻は動画と同じ（Plant を受け取った最初の周期から）
+    zRange   = [-1.0 1.2];
+    mapGrid  = 0.05;
+    viewHalf = [14 8];
+    arrowLen = 1.5;
+    C = palette();
+
+    map = pcdownsample(pcread(MAPfile), 'gridAverage', mapGrid);
+    mapPt = map.Location;
+    mapPt = mapPt(mapPt(:,3) > L.Z + zRange(1) & mapPt(:,3) < L.Z + zRange(2), :);
+    xyz = rosReadXYZ(cloud);
+    xyz = double(xyz(all(isfinite(xyz),2), :));
+    R = eul2rotm([L.Yaw, L.Pitch, L.Roll], 'ZYX');
+    pt = xyz*R.' + [L.X, L.Y, L.Z];
+    pt = pt(pt(:,3) > L.Z + zRange(1) & pt(:,3) < L.Z + zRange(2), :);
+    frames = find(any(base(:,1:3) ~= 0, 2));
+    drawn = frames(frames <= cyc);
+    pose = base(cyc,:);
+
+    fig = figure('Units', 'inches', 'Position', [1 1 1200/96 760/96], 'Color', 'w');
+    ax = axes(fig, 'Position', [0.08 0.11 0.9 0.86]);
+    hold(ax, 'on');
+    p_map    = scatter(ax, mapPt(:,1), mapPt(:,2), 2, [0.6 0.6 0.6], 'filled');
+    p_traj   = plot(ax, base(drawn,1), base(drawn,2), '-', 'Color', C(1,:), 'LineWidth', 2.0);
+    p_scan   = scatter(ax, pt(:,1), pt(:,2), 4, C(2,:), 'filled');
+    p_lidar  = plot(ax, L.X, L.Y, 'o', 'Color', C(3,:), 'MarkerFaceColor', C(3,:), 'MarkerSize', 7);
+    p_robot  = quiver(ax, pose(1), pose(2), arrowLen*cos(pose(6)), arrowLen*sin(pose(6)), 0, ...
+                      'Color', 'k', 'LineWidth', 3, 'MaxHeadSize', 2);
+    p_center = plot(ax, pose(1), pose(2), 'o', 'Color', 'k', 'MarkerFaceColor', 'k', 'MarkerSize', 9);
+    text(ax, 0.02, 0.96, sprintf('$t = %.2f$ s, Fitness score = %.4f m$^2$', T(cyc) - T(frames(1)), fmax), ...
+        'Units', 'normalized', 'FontSize', 20, 'Interpreter', 'latex', ...
+        'BackgroundColor', [1 1 1], 'EdgeColor', [0 0 0], 'VerticalAlignment', 'top');
+    legend(ax, [p_map, p_scan, p_traj, p_center, p_robot, p_lidar], ...
+        {'Map', 'Scan', 'Trajectory', 'Vehicle center', 'Heading', 'LiDAR'}, 'Location', 'northeast');
+    set(ax, 'FontSize', 20, 'FontName', 'Times');
+    xlabel(ax, '$X$ (m)', 'Interpreter', 'latex', 'FontSize', 20);
+    ylabel(ax, '$Y$ (m)', 'Interpreter', 'latex', 'FontSize', 20);
+    axis(ax, 'equal');
+    grid(ax, 'on');
+    box(ax, 'on');
+    ax.XColor = 'k';
+    ax.YColor = 'k';
+    ax.XLim = pose(1) + [-1 1]*viewHalf(1);
+    ax.YLim = pose(2) + [-1 1]*viewHalf(2);
 end
 
 function f = fitnessScore(raw, lp, MAPfile)
@@ -337,9 +396,13 @@ function [p,average] = plot_average(T,data)
     p = plot(T([1,end],:),[average,average], '-', 'Color', C(2,:), 'LineWidth', 1.2);
 end
 
-function saveFigure(Name, Outputdir)
+function saveFigure(Name, Outputdir, legendSize)
+    % legendSize：凡例の文字 [pt]．既定 13（computation_Time と同じ）．地図の図は動画と同じ 14
+    if nargin < 3
+        legendSize = 13;
+    end
 	hold off;
-    set(findobj(gcf, 'Type', 'Legend'), 'FontSize', 13);   % computation_Time と同じ
+    set(findobj(gcf, 'Type', 'Legend'), 'FontSize', legendSize);
 	saveas(gcf,strcat(Outputdir,strcat('/eps/',Name)),'epsc');
     saveas(gcf,strcat(Outputdir,strcat('/jpeg/',Name)),'jpeg');
 	savefig(gcf,strcat(Outputdir,strcat('/fig/',Name)));
