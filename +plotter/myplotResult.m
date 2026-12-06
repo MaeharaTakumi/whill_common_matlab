@@ -1,6 +1,12 @@
-function  myplotResult(DATAdir,cfg,MAPfile)
+function S = myplotResult(DATAdir,cfg,MAPfile,opts)
     % 自己位置推定（CR_debug）の記録を描く
+    %   DATAdir：記録のフォルダ．2 つ以上（string 配列）渡すと，それぞれの図を軸の範囲をそろえて描く（compareRuns．EKF あり・なしの比較など）
     %   MAPfile：点群地図（.pcd）．渡したときだけフィットネススコアを描く（省く・空なら描かない．無いファイルなら警告して描かない）
+    %   opts（省略可．struct）：
+    %     Outputdir：図の置き場所（既定 DATAdir/result．比較のときは既定 <最初の記録の親>/compare で，その下に記録のフォルダ名ごと）
+    %     TimeLim：比較のときの時間軸 [s]（既定 [0, 最も短い記録の終わりを秒で切り捨て]）
+    %     Figures・Limits・Fitness：compareRuns が使う（描く図の名前・軸の範囲・求めたフィットネススコア）
+    %   S：図に使った値（compareRuns が範囲を決めるのに使う）
     %   NDT の情報（/localization_debug，sensor(5)．LIDAR_pose.NDT_info．2026-11-19 より前は sensor(7) の NDT_info）：位置合わせの時間・
     %     angle_diff（受け取った周期だけ）．angle_diff は初期値と NDT の解のそれぞれの回転の大きさ（軸角の角度）の差で，2 つの姿勢の間の
     %     角度ではない（yaw が 0・±π をまたぐと小さく出る）ので，図では Rotation magnitude difference と呼ぶ
@@ -19,6 +25,8 @@ function  myplotResult(DATAdir,cfg,MAPfile)
     %   新しい点群を受け取った周期は，点群の stamp が前の周期と違う周期
     %   Pose_XY_Yaw：Plant の x・y（右の縦軸）と yaw（左の縦軸）．Velocity：車輪のオドメトリ（Plant.odom）の速度（右）と角速度（左）
     %   NDT のフィットネススコア（ndt_fitness_score）：NDT_info.score（NDT の解での値）．地図を渡さなくても描く
+    %   動作の区間（commandPhases）：MATLAB が送った指令 V（userLocal.V = [v; omega]）の符号で停止・左旋回・右旋回・直進などに分け，
+    %     fitness_score・Pose_XY_Yaw・ndt_matching_time・ndt_angle_diff の背景に色で描く（凡例は図の上）．V の無い記録は描かない
     % 線は後に描くほど細くし，点線・破線は使わない．枠は 4 辺とも黒．図の大きさ・文字は computation_Time と同じ（newFigure）
     %% Settings
     % warning('off','all');
@@ -34,6 +42,29 @@ function  myplotResult(DATAdir,cfg,MAPfile)
     if nargin < 3
         MAPfile = "";
     end
+    if nargin < 4 || isempty(opts)
+        opts = struct();
+    end
+
+    DATAdir = string(DATAdir);
+    if numel(DATAdir) > 1
+        out = compareRuns(DATAdir, MAPfile, opts);
+    else
+        out = plotRun(DATAdir, MAPfile, opts);
+    end
+    if nargout > 0   % 出力を受けないとき（main.m など，; の無い呼び出し）に ans を表示しない
+        S = out;
+    end
+end
+
+function S = plotRun(DATAdir, MAPfile, opts)
+    % 1 つの記録を描く．opts.Figures（既定 "all"）にある図だけ描き，opts.Limits の範囲にする．
+    % opts.Fitness があればフィットネススコアを計算し直さない
+    Figures = string(getOpt(opts, 'Figures', "all"));
+    L = getOpt(opts, 'Limits', struct());
+    Outputdir = string(getOpt(opts, 'Outputdir', strcat(DATAdir, '/result')));
+    fitGiven = getOpt(opts, 'Fitness', []);
+    want = @(name) any(Figures == "all") || any(Figures == name);
 
     File  = strcat(DATAdir, '/userLocal_tmp.mat');
     load(File, 'tmp');
@@ -42,12 +73,13 @@ function  myplotResult(DATAdir,cfg,MAPfile)
     load(File, 'userLocal');
 
     %% make folda
-    Outputdir = strcat(DATAdir,'/result');
-    mkdir(Outputdir,'jpeg');
-    mkdir(Outputdir,'eps');
-    mkdir(Outputdir,'fig');
-    mkdir(Outputdir,'png');
-    mkdir(Outputdir,'pdf');
+    if ~isempty(Figures)
+        for sub = ["jpeg", "eps", "fig", "png", "pdf"]
+            if ~isfolder(fullfile(Outputdir, sub))
+                mkdir(fullfile(Outputdir, sub));
+            end
+        end
+    end
 
     %% データ処理
     tmp_cat=cat(1,tmp{:,1});
@@ -57,11 +89,15 @@ function  myplotResult(DATAdir,cfg,MAPfile)
 
     T = seconds(userLocal.Time)-seconds(userLocal.Time(1));
 
+    % 動作の区間（指令 V から）
+    P = commandPhases(userLocal, T);
+
     % NDT の情報（受け取った周期だけ）
     hasNdt = cellfun(@(r) ~isempty(ndtOf(r)), raw);
     tmp_NDT_info = cellfun(@ndtOf, raw(hasNdt), 'UniformOutput', false);
     tmp_NDT_info = [tmp_NDT_info{:}];
     Tn = T(hasNdt);
+    ndt = struct();
     if ~isempty(tmp_NDT_info)
         ndt.downsampled_points = [tmp_NDT_info.downsampled_points]';
         ndt.matching_time = [tmp_NDT_info.matching_time]';
@@ -91,6 +127,7 @@ function  myplotResult(DATAdir,cfg,MAPfile)
     isNewPair = isNewCloud & cellfun(@(r) isfield(r,'LIDAR_pose') && ~isempty(r.LIDAR_pose), raw);
     lp = cellfun(@(r) r.LIDAR_pose, raw(isNewPair), 'UniformOutput', false);
     lp = [lp{:}];
+    Tl = [];
     if ~isempty(lp)
         Tl = T(isNewPair);
         lidar = [[lp.X]',[lp.Y]',[lp.Z]',[lp.Roll]',[lp.Pitch]',unwrap([lp.Yaw]')] - origin;
@@ -105,18 +142,25 @@ function  myplotResult(DATAdir,cfg,MAPfile)
 
     %% プロット
     if ~isempty(tmp_NDT_info)
-        plotWithAverage(Tn, ndt.matching_time, 'Matching time', 'Matching Time [s]');
-        saveFigure('ndt_matching_time', Outputdir)
+        if want("ndt_matching_time")
+            plotWithAverage(Tn, ndt.matching_time, 'Matching time', 'Matching Time [s]', P, L, 'MatchingTime');
+            saveFigure('ndt_matching_time', Outputdir)
+        end
 
-        plotWithAverage(Tn, ndt.angle_diff, 'Rotation magnitude difference', 'Angle [deg]');
-        saveFigure('ndt_angle_diff', Outputdir)
+        if want("ndt_angle_diff")
+            plotWithAverage(Tn, ndt.angle_diff, 'Rotation magnitude difference', 'Angle [deg]', P, L, 'AngleDiff');
+            saveFigure('ndt_angle_diff', Outputdir)
+        end
 
         % NDT が送ったフィットネススコア（NDT の解での値．地図は要らない）
-        plotWithAverage(Tn, ndt.score, 'NDT fitness score', 'NDT fitness score [m$^2$]');
-        saveFigure('ndt_fitness_score', Outputdir)
+        if want("ndt_fitness_score")
+            plotWithAverage(Tn, ndt.score, 'NDT fitness score', 'NDT fitness score [m$^2$]', [], L, '');
+            saveFigure('ndt_fitness_score', Outputdir)
+        end
     end
 
     % フィットネススコア（地図を渡したときだけ）
+    fit = [];
     if isempty(MAPfile) || strlength(string(MAPfile)) == 0
         fprintf('myplotResult: no map, fitness score skipped\n');
     elseif ~isfile(MAPfile)
@@ -124,7 +168,11 @@ function  myplotResult(DATAdir,cfg,MAPfile)
     elseif isempty(lp)
         fprintf('myplotResult: no pair of point cloud and LIDAR_pose, fitness score skipped\n');
     else
-        fit = fitnessScore(raw(isNewPair), lp, MAPfile);
+        if numel(fitGiven) == numel(lp)
+            fit = fitGiven;
+        else
+            fit = fitnessScore(raw(isNewPair), lp, MAPfile);
+        end
         ok = ~isnan(fit);
         av = mean(fit(ok));
         [fmax, k] = max(fit);
@@ -133,72 +181,101 @@ function  myplotResult(DATAdir,cfg,MAPfile)
             av, fmax, T(pairCycles(k)), nnz(ok));
         C = palette();
 
-        % 推移
-        newFigure();
-        plot(Tl(ok), fit(ok), '-', 'Color', C(1,:), 'LineWidth', 2.0);
-        plot(Tl([1,end]), [av, av], '-', 'Color', C(2,:), 'LineWidth', 1.2);
-        xlabel('Time [s]')
-        ylabel('Fitness score [m$^2$]')
-        timeLim(Tl)
-        legend('Fitness score', sprintf('Average %.3g', av), 'Location', 'best')
-        saveFigure('fitness_score', Outputdir)
+        % 推移（背景に動作の区間）
+        if want("fitness_score")
+            ax = newFigure();
+            [hp, pn] = drawPhases(ax, P);
+            h1 = plot(Tl(ok), fit(ok), '-', 'Color', C(1,:), 'LineWidth', 2.0);
+            h2 = plot(Tl([1,end]), [av, av], '-', 'Color', C(2,:), 'LineWidth', 1.2);
+            xlabel('Time [s]')
+            ylabel('Fitness score [m$^2$]')
+            timeLim(Tl)
+            applyLim(ax, L, 'Fitness')
+            placeLegend(ax, [h1, h2], {'Fitness score', sprintf('Average %.3g', av)}, hp, pn, false)
+            saveFigure('fitness_score', Outputdir)
+        end
 
-        % ヒストグラム（相対度数，ビンの幅 0.002 m^2．平均は描かない）
-        newFigure();
-        histogram(fit(ok), 'BinWidth', 0.002, 'Normalization', 'probability', ...
-            'FaceColor', C(1,:), 'FaceAlpha', 1, 'EdgeColor', 'k');
-        xlabel('Fitness score [m$^2$]')
-        ylabel('Relative frequency')
-        saveFigure('fitness_score_hist', Outputdir)
+        % ヒストグラム（相対度数，ビンの幅 0.002 m^2．平均は描かない）．Limits.FitnessHist があればビンの境目と横軸をその範囲にそろえる
+        if want("fitness_score_hist")
+            ax = newFigure();
+            w = 0.002;
+            style = {'Normalization', 'probability', 'FaceColor', C(1,:), 'FaceAlpha', 1, 'EdgeColor', 'k'};
+            if isfield(L, 'FitnessHist') && ~isempty(L.FitnessHist)
+                edges = L.FitnessHist(1) + (0:round(diff(L.FitnessHist)/w))*w;
+                histogram(fit(ok), 'BinEdges', edges, style{:});
+                xlim(ax, L.FitnessHist)
+            else
+                histogram(fit(ok), 'BinWidth', w, style{:});
+            end
+            xlabel('Fitness score [m$^2$]')
+            ylabel('Relative frequency')
+            saveFigure('fitness_score_hist', Outputdir)
+        end
 
         % 最大の組の点群地図と点群（myplotPointCloudVideo の 1 コマと同じ描き方）
-        plotScanOnMap(MAPfile, raw{pairCycles(k)}.LIDAR, lp(k), baseAll, pairCycles(k), T, fmax);
-        saveFigure('fitness_score_max_scan', Outputdir, 14)
+        if want("fitness_score_max_scan")
+            plotScanOnMap(MAPfile, raw{pairCycles(k)}.LIDAR, lp(k), baseAll, pairCycles(k), T, fmax);
+            saveFigure('fitness_score_max_scan', Outputdir, 14)
+        end
     end
 
-    plotPosition(Tp, state, plantName);
-    saveFigure('Position', Outputdir)
+    if want("Position")
+        plotPosition(Tp, state, plantName);
+        saveFigure('Position', Outputdir)
+    end
 
-    plotAngle(Tp, state, plantName);
-    saveFigure('Angle', Outputdir)
+    if want("Angle")
+        plotAngle(Tp, state, plantName);
+        saveFigure('Angle', Outputdir)
+    end
 
-    % 平面の姿勢：左の縦軸に yaw，右の縦軸に x・y（Position・Angle と同じ値．x・y は最初の値からの差）
-    plotPlanarPose(Tp, state, plantName);
-    saveFigure('Pose_XY_Yaw', Outputdir)
+    % 平面の姿勢：左の縦軸に yaw，右の縦軸に x・y（Position・Angle と同じ値．x・y は最初の値からの差）．背景に動作の区間
+    if want("Pose_XY_Yaw")
+        plotPlanarPose(Tp, state, plantName, P, L);
+        saveFigure('Pose_XY_Yaw', Outputdir)
+    end
 
     % 車輪のオドメトリ（Plant.odom の v・omega．実機は motor_speed，Gazebo は /wheelchair/odom）：左の縦軸に角速度，右の縦軸に速度．
     % 横軸は Plant と同じ周期から
-    if ismember('odom', userLocal.Properties.VariableNames) && size(userLocal.odom, 2) >= 2
+    if want("Velocity") && ismember('odom', userLocal.Properties.VariableNames) && size(userLocal.odom, 2) >= 2
         odom = userLocal.odom(first:end, 1:2);
         plotOdometry(Tp, odom);
         saveFigure('Velocity', Outputdir)
     end
 
     if ~isempty(lp)
-        plotPosition(Tl, lidar, 'LiDAR pose at the cloud stamp');
-        saveFigure('Position_LiDAR', Outputdir)
+        if want("Position_LiDAR")
+            plotPosition(Tl, lidar, 'LiDAR pose at the cloud stamp');
+            saveFigure('Position_LiDAR', Outputdir)
+        end
 
-        plotAngle(Tl, lidar, 'LiDAR pose at the cloud stamp');
-        saveFigure('Angle_LiDAR', Outputdir)
+        if want("Angle_LiDAR")
+            plotAngle(Tl, lidar, 'LiDAR pose at the cloud stamp');
+            saveFigure('Angle_LiDAR', Outputdir)
+        end
 
         % 平面の軌跡：後輪間中心と LiDAR（LiDAR は後輪間中心の周りを取付の距離で回る）
         C = palette();
-        newFigure();
-        plot(state(:,1), state(:,2), '-', 'Color', C(1,:), 'LineWidth', 2.4);
-        plot(lidar(:,1), lidar(:,2), '-', 'Color', C(2,:), 'LineWidth', 1.4);
-        axis equal
-        xlabel('X [m]')
-        ylabel('Y [m]')
-        legend(plantName, 'LiDAR pose at the cloud stamp', 'Location', 'best')
-        saveFigure('Trajectory', Outputdir)
+        if want("Trajectory")
+            newFigure();
+            plot(state(:,1), state(:,2), '-', 'Color', C(1,:), 'LineWidth', 2.4);
+            plot(lidar(:,1), lidar(:,2), '-', 'Color', C(2,:), 'LineWidth', 1.4);
+            axis equal
+            xlabel('X [m]')
+            ylabel('Y [m]')
+            legend(plantName, 'LiDAR pose at the cloud stamp', 'Location', 'best')
+            saveFigure('Trajectory', Outputdir)
+        end
 
         % 新しい組の間隔（点群の stamp の差）．LiDAR の周期より長いところは点群か姿勢を受け取れなかった
-        newFigure();
-        plot(Tl(2:end), diff(stampL)*1e3, '-', 'Color', C(2,:), 'LineWidth', 1.6);
-        xlabel('Time [s]')
-        ylabel('New pair interval [ms]')   % 新しい組（点群と LiDAR の姿勢）の点群の stamp の差
-        timeLim(T)
-        saveFigure('LiDAR_pair_interval', Outputdir)
+        if want("LiDAR_pair_interval")
+            newFigure();
+            plot(Tl(2:end), diff(stampL)*1e3, '-', 'Color', C(2,:), 'LineWidth', 1.6);
+            xlabel('Time [s]')
+            ylabel('New pair interval [ms]')   % 新しい組（点群と LiDAR の姿勢）の点群の stamp の差
+            timeLim(T)
+            saveFigure('LiDAR_pair_interval', Outputdir)
+        end
     end
 
     % 点群の古さ：Plant.Stamp − 使った点群の stamp（周期ごと．新しい点群を受け取った周期は点）．
@@ -206,7 +283,7 @@ function  myplotResult(DATAdir,cfg,MAPfile)
     plants = {tmp_Estimator.Plant}';
     age = (cellfun(@nowOf, raw, plants) - stampAll) * 1e3;
     hasAge = ~isnan(age);
-    if any(hasAge)
+    if want("LiDAR_age") && any(hasAge)
         C = palette();
         Ta = T(hasAge);
         isNew = isNewCloud(hasAge);
@@ -220,6 +297,185 @@ function  myplotResult(DATAdir,cfg,MAPfile)
         legend(sprintf('Every cycle (mean %.0f ms)', mean(age)), ...
             sprintf('New point cloud received (mean %.0f ms)', mean(age(isNew))), 'Location', 'best')
         saveFigure('LiDAR_age', Outputdir)
+    end
+
+    % 図に使った値（compareRuns が範囲を決めるのに使う）
+    S = struct('DATAdir', DATAdir, 'T', T, 'Tp', Tp, 'state', state, 'Tn', Tn, 'ndt', ndt, ...
+        'Tl', Tl, 'fitness', fit, 'phases', P);
+end
+
+function S = compareRuns(DATAdirs, MAPfile, opts)
+    % 複数の記録の図を，軸の範囲をそろえて描く（EKF あり・なしの比較など）．値（平均・ヒストグラム）は各記録の全体のままで，範囲だけそろえる．
+    %   そろえるもの：時間軸（opts.TimeLim）と，fitness_score・ndt_matching_time・ndt_angle_diff の縦軸，Pose_XY_Yaw の左右の縦軸，
+    %   fitness_score_hist の横軸（ビンの境目も）．縦軸の範囲は，時間軸の中の値（と平均）をまとめて描いたときの MATLAB の自動の範囲．
+    %   1 回目は値だけ求め（フィットネススコアも），範囲を決めてから 2 回目に描く（フィットネススコアは計算し直さない）
+    figs = ["fitness_score", "fitness_score_hist", "Pose_XY_Yaw", "ndt_matching_time", "ndt_angle_diff"];
+    DATAdirs = strip(DATAdirs, 'right', '/');
+    for i = 1:numel(DATAdirs)
+        S(i) = plotRun(DATAdirs(i), MAPfile, struct('Figures', strings(0))); %#ok<AGROW>
+    end
+
+    tl = getOpt(opts, 'TimeLim', []);
+    if isempty(tl)
+        tl = [0, floor(min(arrayfun(@(s) s.T(end), S)))];
+    end
+    in = @(t) t >= tl(1) & t <= tl(2);
+    L.Time = tl;
+
+    vFit = {}; vMatch = {}; vAngle = {}; vYaw = {}; vXY = {}; allFit = [];
+    for i = 1:numel(S)
+        s = S(i);
+        if ~isempty(s.fitness)
+            ok = ~isnan(s.fitness);
+            vFit = [vFit, {s.fitness(ok & in(s.Tl)), mean(s.fitness(ok))}]; %#ok<AGROW>
+            allFit = [allFit; s.fitness(ok)]; %#ok<AGROW>
+        end
+        if isfield(s.ndt, 'matching_time')
+            vMatch = [vMatch, {s.ndt.matching_time(in(s.Tn)), mean(s.ndt.matching_time)}]; %#ok<AGROW>
+            vAngle = [vAngle, {s.ndt.angle_diff(in(s.Tn)), mean(s.ndt.angle_diff)}]; %#ok<AGROW>
+        end
+        k = in(s.Tp);
+        vYaw = [vYaw, {s.state(k,6)}]; %#ok<AGROW>
+        vXY = [vXY, {s.state(k,1), s.state(k,2)}]; %#ok<AGROW>
+    end
+    L.Fitness = autoLim(vFit);
+    L.MatchingTime = autoLim(vMatch);
+    L.AngleDiff = autoLim(vAngle);
+    L.Yaw = autoLim(vYaw);
+    L.XY = autoLim(vXY);
+    w = 0.002;
+    L.FitnessHist = [];
+    if ~isempty(allFit)
+        L.FitnessHist = [floor(min(allFit)/w), ceil(max(allFit)/w)]*w;
+    end
+    fprintf(['myplotResult (compare): time [%g %g] s, fitness %s m^2, hist %s m^2, matching time %s s, angle diff %s deg, ' ...
+        'yaw %s rad, x y %s m\n'], tl, mat2str(L.Fitness, 4), mat2str(L.FitnessHist, 4), mat2str(L.MatchingTime, 4), ...
+        mat2str(L.AngleDiff, 4), mat2str(L.Yaw, 4), mat2str(L.XY, 4));
+
+    outRoot = string(getOpt(opts, 'Outputdir', fullfile(fileparts(DATAdirs(1)), "compare")));
+    for i = 1:numel(S)
+        [~, name] = fileparts(DATAdirs(i));
+        plotRun(DATAdirs(i), MAPfile, struct('Figures', figs, 'Limits', L, ...
+            'Outputdir', fullfile(outRoot, name), 'Fitness', S(i).fitness));
+        close all
+    end
+end
+
+function v = getOpt(opts, name, default)
+    if isfield(opts, name)
+        v = opts.(name);
+    else
+        v = default;
+    end
+end
+
+function lim = autoLim(vals)
+    % 値をまとめて描いたときの MATLAB の自動の縦軸の範囲（図の大きさ・文字は newFigure と同じ）．値が無ければ []
+    lim = [];
+    y = cellfun(@(x) x(:), vals(:), 'UniformOutput', false);
+    y = vertcat(y{:});
+    y = y(isfinite(y));
+    if isempty(y), return; end
+    f = figure('Visible', 'off', 'Units', 'inches', 'Position', [1 1 560/96 420/96]);
+    ax = axes(f);
+    ax.FontSize = 16;
+    plot(ax, y);
+    lim = ylim(ax);
+    close(f);
+end
+
+function P = commandPhases(userLocal, T)
+    % 指令 V（userLocal.V．MATLAB が送った cmd_vel [v; omega]）の動作の区間．周期 i〜j が同じ動作なら T(i)〜T(j+1)（最後の区間は T(end) まで）．
+    % 動作：Stop（v = omega = 0），Left spin（v = 0，omega > 0），Right spin（v = 0，omega < 0），Straight（v > 0，omega = 0），
+    % Reverse（v < 0，omega = 0），Turn（v・omega とも 0 でない）．V が無い記録は空
+    P = struct('t0', {}, 't1', {}, 'name', {});
+    if ~ismember('V', userLocal.Properties.VariableNames)
+        return
+    end
+    n = height(userLocal);
+    V = NaN(n, 2);
+    for k = 1:n
+        if iscell(userLocal.V)
+            x = userLocal.V{k};
+        else
+            x = userLocal.V(k, :);
+        end
+        if isnumeric(x) && numel(x) >= 2
+            V(k,:) = x(1:2);
+        end
+    end
+    tol = 1e-6;
+    v0 = abs(V(:,1)) <= tol;
+    w0 = abs(V(:,2)) <= tol;
+    name = strings(n, 1);
+    name(v0 & w0) = "Stop";
+    name(v0 & V(:,2) > tol) = "Left spin";
+    name(v0 & V(:,2) < -tol) = "Right spin";
+    name(V(:,1) > tol & w0) = "Straight";
+    name(V(:,1) < -tol & w0) = "Reverse";
+    name(~v0 & ~w0 & all(isfinite(V), 2)) = "Turn";
+    starts = [1; find(name(2:end) ~= name(1:end-1)) + 1];
+    ends = [starts(2:end) - 1; n];
+    for k = 1:numel(starts)
+        if name(starts(k)) == "", continue; end
+        P(end+1) = struct('t0', T(starts(k)), 't1', T(min(ends(k) + 1, n)), 'name', name(starts(k))); %#ok<AGROW>
+    end
+end
+
+function c = phaseColor(name)
+    % 動作の区間の背景の色（dataviz の参照パレット．線の青・橙・緑と別の色相．停止は無彩色の灰）
+    switch name
+        case "Stop",       c = [154 154 154]/255;
+        case "Left spin",  c = [106  76 226]/255;   % violet
+        case "Right spin", c = [238 127 172]/255;   % magenta
+        case "Straight",   c = [242 166   0]/255;   % yellow
+        case "Reverse",    c = [236  70  71]/255;   % red
+        otherwise,         c = [  0 138  23]/255;   % green（Turn）
+    end
+end
+
+function [h, names] = drawPhases(ax, P)
+    % 背景に動作の区間を描く（xregion．線の後ろ．縦軸の範囲には効かない）．凡例に入れる図形（動作ごとに最初の 1 つ）と名前を返す．
+    % 左右に縦軸がある図では，左の縦軸を選んでから呼ぶ
+    h = gobjects(1, 0);
+    names = {};
+    for k = 1:numel(P)
+        r = xregion(ax, P(k).t0, P(k).t1, 'FaceColor', phaseColor(P(k).name), 'FaceAlpha', 0.2);
+        if ~any(strcmp(names, P(k).name))
+            h(end+1) = r; %#ok<AGROW>
+            names{end+1} = char(P(k).name); %#ok<AGROW>
+        end
+    end
+end
+
+function applyLim(ax, L, key)
+    % compareRuns がそろえた範囲：L.Time を横軸，L.(key) を縦軸に（無いものはそのまま）
+    if isfield(L, 'Time') && ~isempty(L.Time)
+        xlim(ax, L.Time);
+    end
+    if ~isempty(key) && isfield(L, key) && ~isempty(L.(key))
+        ylim(ax, L.(key));
+    end
+end
+
+function placeLegend(ax, handles, names, hp, pnames, dual)
+    % 動作の区間があれば，線と区間をまとめた凡例を図の上（軸の外，2 行）に置く．無ければ今までどおり
+    % （左右に縦軸がある図は legendAboveLines，ほかは 'best'）
+    if isempty(hp)
+        if dual
+            legendAboveLines(ax, handles, names);
+        else
+            legend(ax, handles, names, 'Location', 'best');
+        end
+    else
+        % 2 行にする．名前が長くて図の幅に収まらなければ列を減らす（文字は saveFigure と同じ 13 pt で測る）
+        n = numel(handles) + numel(hp);
+        lg = legend(ax, [handles, hp], [names, pnames], 'Location', 'northoutside', 'NumColumns', ceil(n/2), 'FontSize', 13);
+        drawnow
+        while lg.NumColumns > 1 && (lg.Position(1) < 0.01 || lg.Position(1) + lg.Position(3) > 0.99)
+            lg.NumColumns = lg.NumColumns - 1;
+            drawnow
+        end
     end
 end
 
@@ -354,15 +610,18 @@ function timeLim(T)
     end
 end
 
-function plotWithAverage(T, data, name, yName)
+function plotWithAverage(T, data, name, yName, P, L, key)
+    % 推移と平均．P：動作の区間（背景．[] なら描かない），L・key：compareRuns がそろえた範囲（L.Time と L.(key)）
     C = palette();
-    newFigure();
-    plot(T, data, '-', 'Color', C(1,:), 'LineWidth', 2.0);
-    [~, av] = plot_average(T, data);
+    ax = newFigure();
+    [hp, pn] = drawPhases(ax, P);
+    h1 = plot(T, data, '-', 'Color', C(1,:), 'LineWidth', 2.0);
+    [h2, av] = plot_average(T, data);
     xlabel('Time [s]')
     ylabel(yName)
     timeLim(T)
-    legend(name, sprintf('Average %.3g', av), 'Location', 'best')
+    applyLim(ax, L, key)
+    placeLegend(ax, [h1, h2], {name, sprintf('Average %.3g', av)}, hp, pn, false)
 end
 
 function plotPosition(T, s, name)
@@ -401,23 +660,28 @@ function plotAngle(T, s, name)
     legendAboveLines(ax, [h1, h2, h3], {'Roll', 'Pitch', 'Yaw'})
 end
 
-function plotPlanarPose(T, s, name)
-    % 左の縦軸に yaw [rad]，右の縦軸に x・y [m]
+function plotPlanarPose(T, s, name, P, L)
+    % 左の縦軸に yaw [rad]，右の縦軸に x・y [m]．P：動作の区間（背景），L：compareRuns がそろえた範囲（L.Time・L.Yaw・L.XY）
     C = palette();
     ax = newFigure();
     yyaxis left
+    [hp, pn] = drawPhases(ax, P);
     hYaw = plot(T, s(:,6), '-', 'Color', C(3,:), 'LineWidth', 2.4);
     ylabel('Yaw [rad]')
+    applyLim(ax, L, 'Yaw')
     yyaxis right
     hX = plot(T, s(:,1), '-', 'Color', C(1,:), 'LineWidth', 1.8);
     hY = plot(T, s(:,2), '-', 'Color', C(2,:), 'LineWidth', 1.2);
     ylabel('Position (X, Y) [m]')
+    applyLim(ax, L, 'XY')
     ax.YAxis(1).Color = 'k';
     ax.YAxis(2).Color = 'k';
     xlabel('Time [s]')
-    timeLim(T)
+    if ~isfield(L, 'Time') || isempty(L.Time)
+        timeLim(T)
+    end
     title(name)
-    legendAboveLines(ax, [hX, hY, hYaw], {'X', 'Y', 'Yaw'})
+    placeLegend(ax, [hX, hY, hYaw], {'X', 'Y', 'Yaw'}, hp, pn, true)
 end
 
 function plotOdometry(T, odom)
